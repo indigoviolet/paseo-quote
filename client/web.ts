@@ -4,6 +4,7 @@ import { Platform } from "react-native";
 import {
   listTargetChats,
   sendReply,
+  startFreshChat,
   startSideChat,
   type SendBehavior,
   type TargetChat,
@@ -45,6 +46,7 @@ const FILE_SOURCE_EDITOR = '[data-testid="file-source-editor"]';
 const COMPOSER = "textarea[data-composer-input]";
 /** A split-view pane; its tab row names the active tab it shows. */
 const PANE = '[data-testid^="workspace-pane-"]';
+const AGENT_TAB = '[data-testid^="workspace-tab-agent_"]';
 const ACTIVE_AGENT_TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
 const ANY_ACTIVE_TAB = '[data-testid^="workspace-tab-"][aria-selected="true"], [role="tab"][aria-selected="true"]';
 const AGENT_TAB_PREFIX = "workspace-tab-agent_";
@@ -428,14 +430,35 @@ function nearestUnique(from: DomElement, selector: string): DomElement | null {
   return null;
 }
 
-function visibleActiveAgentIds(): string[] {
-  const tabs = Array.from(document.querySelectorAll(ACTIVE_AGENT_TAB)).filter(isVisible);
-  const ids: string[] = [];
+interface OpenAgentTab {
+  agentId: string;
+  title: string | null;
+  active: boolean;
+}
+
+/** All visible open agent tabs in the current workspace (across split panes). */
+function visibleOpenAgentTabs(): OpenAgentTab[] {
+  const tabs = Array.from(document.querySelectorAll(AGENT_TAB)).filter(isVisible);
+  const seen = new Set<string>();
+  const result: OpenAgentTab[] = [];
   for (const tab of tabs) {
-    const id = agentIdOf(tab);
-    if (id && !ids.includes(id)) ids.push(id);
+    const agentId = agentIdOf(tab);
+    if (!agentId || seen.has(agentId)) continue;
+    seen.add(agentId);
+    const title = tab.getAttribute("title")?.trim() || tab.textContent?.trim() || null;
+    result.push({
+      agentId,
+      title,
+      active: tab.getAttribute("aria-selected") === "true",
+    });
   }
-  return ids;
+  return result;
+}
+
+function visibleActiveAgentIds(): string[] {
+  return visibleOpenAgentTabs()
+    .filter((tab) => tab.active)
+    .map((tab) => tab.agentId);
 }
 
 function agentIdFromEventTarget(target: DomNode | null): string | null {
@@ -921,6 +944,8 @@ function createSelectionBar(): () => void {
   let mode: Mode = "hidden";
   let snapshot: Snapshot | null = null;
   let targetAgentId: string | null = null;
+  /** In side-chat mode: either an open tab's agentId to fork, or `"new"` for a fresh chat. */
+  let sideTarget: string | "new" = "new";
   let availableChats: TargetChat[] = [];
   let chatsLoading = false;
   let chatsRequestId = 0;
@@ -945,19 +970,22 @@ function createSelectionBar(): () => void {
     }
   };
 
-  const chatTitleFor = (agentId: string | null): string => {
+  const chatTitleFor = (agentId: string | null, fallbackTitle?: string | null): string => {
     if (!agentId) return chatsLoading ? "Loading…" : "Select chat";
     const found = availableChats.find((chat) => chat.agentId === agentId);
     if (found) return found.title;
+    if (fallbackTitle) return fallbackTitle;
+    const openTab = visibleOpenAgentTabs().find((tab) => tab.agentId === agentId);
+    if (openTab?.title) return openTab.title;
     return agentId.slice(0, 12);
   };
 
   const updateTargetUi = () => {
     const label =
       mode === "side"
-        ? targetAgentId
-          ? `Fork: ${chatTitleFor(targetAgentId)}`
-          : "Pick parent chat"
+        ? sideTarget === "new"
+          ? "New chat"
+          : `Fork: ${chatTitleFor(sideTarget)}`
         : chatTitleFor(targetAgentId);
     for (const el of targetLabels()) {
       el.textContent = label;
@@ -971,16 +999,52 @@ function createSelectionBar(): () => void {
     for (const reply of CANNED) {
       button(reply).disabled = !hasTarget;
     }
-    button("side").disabled = !hasTarget;
+    button("side").disabled = registry().clients.length === 0;
+    if (mode === "side") {
+      cardTitle.textContent = sideTarget === "new" ? "New chat" : "Side chat";
+      field.placeholder =
+        sideTarget === "new" ? "Ask about this in a new chat…" : "Ask about this in a side chat…";
+      button("submit").textContent = sideTarget === "new" ? "Send" : "Ask";
+    }
     if (menuOpen) renderMenu();
   };
 
   const renderMenu = () => {
+    const items: string[] = [];
+
+    if (mode === "side") {
+      const openTabs = visibleOpenAgentTabs();
+      if (openTabs.length === 0) {
+        items.push(`<div class="menu-empty">No open chat tabs in this workspace</div>`);
+      } else {
+        for (const tab of openTabs) {
+          const selected = sideTarget === tab.agentId;
+          const title = chatTitleFor(tab.agentId, tab.title);
+          const meta =
+            tab.agentId === snapshot?.sourceAgentId ? "current" : tab.active ? "active" : "";
+          items.push(
+            `<button class="menu-item" role="option" data-select-side-target="${escapeHtml(tab.agentId)}" data-selected="${selected ? "true" : "false"}" title="${escapeHtml(title)}">` +
+              `<span class="menu-item-label">Fork: ${escapeHtml(title)}</span>` +
+              (meta ? `<span class="menu-item-meta">${escapeHtml(meta)}</span>` : "") +
+              `</button>`,
+          );
+        }
+      }
+      items.push(`<div class="menu-sep"></div>`);
+      items.push(
+        `<button class="menu-item" role="option" data-select-side-target="new" data-selected="${sideTarget === "new" ? "true" : "false"}">` +
+          `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
+          `<span class="menu-item-meta">fresh</span>` +
+          `</button>`,
+      );
+      menu.innerHTML = items.join("");
+      return;
+    }
+
     if (chatsLoading && availableChats.length === 0) {
       menu.innerHTML = `<div class="menu-empty">Loading chats…</div>`;
       return;
     }
-    const items: string[] = [];
     const currentWorkspaceId =
       availableChats.find((chat) => chat.agentId === targetAgentId)?.workspaceId ?? null;
     const ordered = [...availableChats].sort((a, b) => {
@@ -1014,14 +1078,23 @@ function createSelectionBar(): () => void {
       }
     }
 
-    if (mode !== "side") {
-      items.push(`<div class="menu-sep"></div>`);
+    const openTabs = visibleOpenAgentTabs();
+    const defaultForkTab =
+      openTabs.find((tab) => tab.agentId === targetAgentId) ?? openTabs[0] ?? null;
+    items.push(`<div class="menu-sep"></div>`);
+    if (defaultForkTab) {
       items.push(
-        `<button class="menu-item" role="option" data-action="new-side-from-menu" ${!targetAgentId ? "disabled" : ""}>` +
-          `<span class="menu-item-label">${svg(ICON.plus, 12)} New side chat${targetAgentId ? ` (from ${escapeHtml(chatTitleFor(targetAgentId))})` : ""}</span>` +
+        `<button class="menu-item" role="option" data-action="new-side-from-menu">` +
+          `<span class="menu-item-label">${svg(ICON.plus, 12)} Side chat (fork ${escapeHtml(chatTitleFor(defaultForkTab.agentId, defaultForkTab.title))})</span>` +
           `</button>`,
       );
     }
+    items.push(
+      `<button class="menu-item" role="option" data-action="new-fresh-from-menu">` +
+        `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
+        `<span class="menu-item-meta">fresh</span>` +
+        `</button>`,
+    );
 
     menu.innerHTML = items.join("");
   };
@@ -1126,7 +1199,7 @@ function createSelectionBar(): () => void {
     loadChats(targetAgentId);
   };
 
-  const openCard = (nextMode: "comment" | "side") => {
+  const openCard = (nextMode: "comment" | "side", initialSideTarget?: string | "new") => {
     if (!snapshot) return;
     mode = nextMode;
     setMenuOpen(false);
@@ -1141,10 +1214,17 @@ function createSelectionBar(): () => void {
       hint.textContent = "Enter — send · Shift+Enter — new line";
       button("submit").textContent = "Send";
     } else {
-      cardTitle.textContent = "Side chat";
-      field.placeholder = "Ask about this in a side chat…";
+      const openTabs = visibleOpenAgentTabs();
+      if (initialSideTarget) {
+        sideTarget = initialSideTarget;
+      } else if (targetAgentId && openTabs.some((tab) => tab.agentId === targetAgentId)) {
+        sideTarget = targetAgentId;
+      } else if (openTabs.length > 0) {
+        sideTarget = openTabs[0]!.agentId;
+      } else {
+        sideTarget = "new";
+      }
       hint.textContent = "Enter — ask · Shift+Enter — new line";
-      button("submit").textContent = "Ask";
     }
     updateTargetUi();
     place(snapshot.last, "below");
@@ -1268,11 +1348,12 @@ function createSelectionBar(): () => void {
 
   const submitCard = () => {
     const current = snapshot;
-    const agentId = targetAgentId;
-    if (!current || !agentId || !field.value.trim()) return;
-    saveLastAgentId(agentId);
+    if (!current || !field.value.trim()) return;
 
     if (mode === "comment") {
+      const agentId = targetAgentId;
+      if (!agentId) return;
+      saveLastAgentId(agentId);
       const text = formatReply(current.source, field.value);
       void run(async () => {
         const owner = await resolveOwner(agentId);
@@ -1284,10 +1365,33 @@ function createSelectionBar(): () => void {
 
     if (mode === "side") {
       const question = field.value;
+      const chosen = sideTarget;
+      if (chosen === "new") {
+        const refId =
+          targetAgentId ?? visibleOpenAgentTabs()[0]?.agentId ?? availableChats[0]?.agentId ?? null;
+        void run(async () => {
+          const owner = refId ? await resolveOwner(refId) : registry().clients[0];
+          if (!owner) throw new Error("No Paseo host is connected.");
+          const created = await startFreshChat(owner.paseo, {
+            referenceAgentId: refId,
+            quote: formatQuote(current.source),
+            question,
+            filePath: current.filePath,
+          });
+          owner.openPanel("side-chat", {
+            workspaceId: created.workspaceId,
+            agentId: created.agentId,
+            location: "explorer",
+          });
+        });
+        return;
+      }
+
+      saveLastAgentId(chosen);
       void run(async () => {
-        const owner = await resolveOwner(agentId);
+        const owner = await resolveOwner(chosen);
         const side = await startSideChat(owner.paseo, {
-          agentId,
+          agentId: chosen,
           quote: formatQuote(current.source),
           question,
           filePath: current.filePath,
@@ -1309,6 +1413,7 @@ function createSelectionBar(): () => void {
     side: () => openCard("side"),
     "toggle-target": () => setMenuOpen(!menuOpen),
     "new-side-from-menu": () => openCard("side"),
+    "new-fresh-from-menu": () => openCard("side", "new"),
     copy,
     cancel: hide,
     submit: submitCard,
@@ -1321,6 +1426,17 @@ function createSelectionBar(): () => void {
   };
   const onPanelClick: DomListener = (event) => {
     const el = elementOf(event.target);
+    const selectSideBtn = el?.closest("button[data-select-side-target]") as DomButton | null;
+    if (selectSideBtn) {
+      const chosen = selectSideBtn.getAttribute("data-select-side-target");
+      if (chosen) {
+        sideTarget = chosen;
+        if (chosen !== "new") saveLastAgentId(chosen);
+        setMenuOpen(false);
+        updateTargetUi();
+      }
+      return;
+    }
     const selectChatBtn = el?.closest("button[data-select-chat]") as DomButton | null;
     if (selectChatBtn) {
       const chosen = selectChatBtn.getAttribute("data-select-chat");

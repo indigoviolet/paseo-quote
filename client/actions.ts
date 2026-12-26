@@ -97,6 +97,72 @@ export async function startSideChat(
   return { agentId: child.id, workspaceId };
 }
 
+/**
+ * Starts a standalone new chat in the current workspace with no parent session
+ * link. Inherits workspace and provider/model defaults from `referenceAgentId`
+ * when available, or falls back to the first active workspace/provider.
+ */
+export async function startFreshChat(
+  paseo: PaseoApi,
+  input: {
+    referenceAgentId?: string | null;
+    workspaceId?: string | null;
+    quote: string;
+    question: string;
+    filePath?: string | null;
+  },
+): Promise<SideChat> {
+  let workspaceId = input.workspaceId ?? null;
+  let provider: string | null = null;
+  let modeId: string | undefined;
+  let thinkingOptionId: string | undefined;
+
+  if (input.referenceAgentId) {
+    const ref = paseo.agents.ref(input.referenceAgentId);
+    const snapshot = (await ref.refresh())?.agent ?? ref.current();
+    if (snapshot) {
+      workspaceId ??= snapshot.workspaceId ?? null;
+      const model = snapshot.model ?? snapshot.runtimeInfo?.model ?? null;
+      provider = model ? `${snapshot.provider}/${model}` : snapshot.provider;
+      modeId = snapshot.currentModeId ?? undefined;
+      thinkingOptionId = snapshot.thinkingOptionId ?? undefined;
+    }
+  }
+
+  if (!workspaceId) {
+    const workspaces = await paseo.workspaces.list({ page: { limit: 1 } });
+    workspaceId = workspaces.entries[0]?.id ?? null;
+  }
+  if (!workspaceId) throw new Error("No active workspace available for a new chat.");
+
+  if (!provider) {
+    const available = await paseo.providers.listAvailable();
+    const first = available.providers.find((entry) => entry.available) ?? available.providers[0];
+    if (!first) throw new Error("No available provider configured.");
+    provider = first.provider;
+  }
+
+  const question = input.question.trim();
+  const titleLine = question.split("\n")[0]?.trim() ?? "";
+  const title = titleLine
+    ? titleLine.length > 48
+      ? `${titleLine.slice(0, 47)}…`
+      : titleLine
+    : "New chat";
+
+  const created = await paseo.workspaces.ref(workspaceId).agents.create({
+    config: {
+      provider,
+      modeId,
+      thinkingOptionId,
+    },
+    title,
+    prompt: question ? `${input.quote}\n\n${question}` : input.quote,
+    metadata: input.filePath?.trim() ? { "quote.filePath": input.filePath.trim() } : undefined,
+  });
+  return { agentId: created.id, workspaceId };
+}
+
 export interface TargetChat {
   agentId: string;
   workspaceId: string | null;
