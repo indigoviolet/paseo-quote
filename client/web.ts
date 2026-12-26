@@ -1,50 +1,62 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { copyText } from "@getpaseo/plugin/client/react-native";
 import { Platform } from "react-native";
-import { sendReply, startSideChat, type SendBehavior } from "./actions";
+import {
+  listTargetChats,
+  sendReply,
+  startSideChat,
+  type SendBehavior,
+  type TargetChat,
+} from "./actions";
 import { formatQuote, formatReply, joinParagraph, type QuoteSource } from "./format";
 
 /*
- * The selection bar: Quote, ok, explain, Side chat, and Copy for text selected in a chat.
+ * The selection bar: Quote, Comment, ok, explain, Side chat, target chat picker,
+ * and Copy for text selected in a chat or a Markdown file.
  *
  * Web and desktop only. iOS and Android route selection through the platform
  * menu, which a plugin cannot extend.
  *
- * Plugins have no composer API and no portal, so this module drives the host
- * DOM directly. Every host selector it relies on is listed below; when a Paseo
- * release renames one, this list is the place to fix.
- *
- * The bar lives in a shadow root on `document.body`: the chat clips and
- * translates its content, and the host's global CSS would otherwise restyle the
- * bar. The side chat field is the one exception. It is a light-DOM textarea slotted
- * into the shadow tree, because the host's keyboard shortcuts classify the
- * event target: a textarea reads as "editable", while anything inside a shadow
- * root reads as the shadow host, where Escape interrupts the agent and Space
- * toggles voice.
+ * The bar lives in a shadow root on `document.body`: the chat and file panes
+ * clip and translate their content, and the host's global CSS would otherwise
+ * restyle the bar. The comment / side-chat field is the one exception: it is a
+ * light-DOM textarea slotted into the shadow tree, because the host's keyboard
+ * shortcuts classify the event target (a textarea reads as "editable", while
+ * anything inside a shadow root reads as the shadow host).
  *
  * Paseo evaluates this bundle once per daemon the app is connected to, so with
  * several daemons there are several installations on one page. They share one
- * bar through a registry on `window`, and an action goes to the daemon that owns
- * the selected agent: the markup names the agent but not its host.
+ * bar through a registry on `window`, and actions route to the daemon that owns
+ * the selected agent.
  */
 
 // ---------------------------------------------------------------------------
-// Host DOM contract (Paseo 0.10)
+// Host DOM contract
 
 /** One chat transcript. Inactive tabs keep theirs mounted with `display: none`. */
 const CHAT_SCROLL = '[data-testid="agent-chat-scroll"]';
+/** File viewer pane (Markdown preview, source editor, etc.). */
+const FILE_PANE = '[data-testid="workspace-file-pane"]';
+/** Rendered Markdown preview inside a file pane. */
+const MARKDOWN_PREVIEW = '[data-testid="markdown-preview-frame"]';
+/** Source editor (CodeMirror) inside a file pane. */
+const FILE_SOURCE_EDITOR = '[data-testid="file-source-editor"]';
 /** The composer textarea. Every retained chat has one, visible or not. */
 const COMPOSER = "textarea[data-composer-input]";
-/** A split-view pane; its tab row names the agent whose chat it shows. */
+/** A split-view pane; its tab row names the active tab it shows. */
 const PANE = '[data-testid^="workspace-pane-"]';
 const ACTIVE_AGENT_TAB = '[data-testid^="workspace-tab-agent_"][aria-selected="true"]';
+const ANY_ACTIVE_TAB = '[data-testid^="workspace-tab-"][aria-selected="true"], [role="tab"][aria-selected="true"]';
 const AGENT_TAB_PREFIX = "workspace-tab-agent_";
-/** Markdown serialization hints the host puts on rendered assistant messages. */
+/** Markdown serialization hints the host puts on rendered Markdown. */
 const CODE_BLOCK = '[data-paseo-markdown-tag="pre"]';
 const CODE_SPAN = '[data-paseo-markdown-tag="code"]';
 const CODE_LANGUAGE_ATTRIBUTE = "data-paseo-markdown-language";
 /** Monospace surfaces such as tool output. */
 const CODE_SURFACE = "[data-pmono]";
+
+const MARKDOWN_FILE_RE = /\.(md|mdx|markdown|mdown|mkd)$/i;
+const LAST_AGENT_STORAGE_KEY = "@paseo-quote:last-agent-id";
 
 // ---------------------------------------------------------------------------
 // The DOM this module uses. The plugin typechecks without the DOM library.
@@ -171,6 +183,7 @@ declare const document: DomEventTarget & {
   readonly body: DomElement;
   createElement(tag: "div"): DomElement;
   createElement(tag: "textarea"): DomTextArea;
+  querySelectorAll(selector: string): ArrayLike<DomElement>;
   execCommand(command: "insertText", showUi: boolean, value: string): boolean;
 };
 declare const Event: new (type: string, init?: { bubbles?: boolean }) => DomEvent;
@@ -180,8 +193,10 @@ declare const ClipboardEvent: new (
   init: { bubbles: boolean; cancelable: boolean; clipboardData: DomDataTransfer },
 ) => DomEvent;
 
-declare const localStorage: { getItem(key: string): string | null };
-declare const navigator: { readonly userAgent: string };
+declare const localStorage: {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+};
 
 const ELEMENT_NODE = 1;
 
@@ -203,6 +218,25 @@ function readSendBehavior(): SendBehavior {
   return "steer";
 }
 
+function readStoredLastAgentId(): string | null {
+  try {
+    const value = localStorage.getItem(LAST_AGENT_STORAGE_KEY);
+    return value && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastAgentId(agentId: string): void {
+  const state = registry();
+  state.lastAgentId = agentId;
+  try {
+    localStorage.setItem(LAST_AGENT_STORAGE_KEY, agentId);
+  } catch {
+    // Ignore storage errors (private mode, quota, etc.).
+  }
+}
+
 // ---------------------------------------------------------------------------
 // One bar for every installation on the page
 
@@ -211,11 +245,18 @@ interface QuoteRegistry {
   /** Removes the shared bar; null until the first installation creates it. */
   removeBar: (() => void) | null;
   lastOwner: { agentId: string; client: PluginClientContext } | null;
+  /** Most recently interacted-with or targeted chat, for preselection. */
+  lastAgentId: string | null;
 }
 
 /** On `window`: each installation evaluates its own copy of this module. */
 function registry(): QuoteRegistry {
-  window.__paseoQuote ??= { clients: [], removeBar: null, lastOwner: null };
+  window.__paseoQuote ??= {
+    clients: [],
+    removeBar: null,
+    lastOwner: null,
+    lastAgentId: readStoredLastAgentId(),
+  };
   return window.__paseoQuote;
 }
 
@@ -242,9 +283,10 @@ async function findOwner(agentId: string): Promise<PluginClientContext> {
 }
 
 // ---------------------------------------------------------------------------
-// Reading a selection
+// Reading a selection (chat transcript or Markdown file)
 
 interface Snapshot {
+  kind: "chat" | "markdown";
   source: QuoteSource;
   /** Rendered text, for the preview. */
   preview: string;
@@ -252,8 +294,12 @@ interface Snapshot {
   last: DomRect;
   /** Where the selection's text is taken from; supplies the popup colors. */
   anchor: DomElement;
+  /** Local composer textarea if the selection is inside a visible chat pane. */
   composer: DomTextArea | null;
-  agentId: string | null;
+  /** Chat we are selecting inside, if `kind === "chat"`. */
+  sourceAgentId: string | null;
+  /** Filename or path when `kind === "markdown"`. */
+  filePath: string | null;
 }
 
 function elementOf(node: DomNode | null): DomElement | null {
@@ -261,9 +307,34 @@ function elementOf(node: DomNode | null): DomElement | null {
   return node.nodeType === ELEMENT_NODE ? (node as DomElement) : node.parentElement;
 }
 
+function extractFileNameFromPane(filePane: DomElement): string | null {
+  // Check the active tab in the owning split pane.
+  const tab = nearestUnique(filePane, ANY_ACTIVE_TAB);
+  const candidates = [
+    tab?.getAttribute("title"),
+    tab?.getAttribute("aria-label"),
+    tab?.textContent,
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (trimmed) return trimmed;
+  }
+  // Fallback: look for any visible element with a title/text ending in a Markdown extension inside the file pane.
+  const titled = filePane.querySelectorAll("[title]");
+  for (let i = 0; i < titled.length; i += 1) {
+    const title = titled[i]!.getAttribute("title")?.trim();
+    if (title && MARKDOWN_FILE_RE.test(title)) return title;
+  }
+  return null;
+}
+
+function isMarkdownFileName(name: string | null): boolean {
+  return Boolean(name && MARKDOWN_FILE_RE.test(name.trim()));
+}
+
 /**
  * The live selection, or null unless it is non-empty and both of its ends sit
- * in the same chat transcript.
+ * in the same chat transcript or Markdown file view.
  */
 function readSnapshot(ignore: DomElement): Snapshot | null {
   const selection = window.getSelection();
@@ -275,8 +346,6 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
   const start = elementOf(range.startContainer);
   const end = elementOf(range.endContainer);
   if (!start || !end || ignore.contains(start)) return null;
-  const transcript = start.closest(CHAT_SCROLL);
-  if (!transcript || end.closest(CHAT_SCROLL) !== transcript) return null;
 
   const rects = range.getClientRects();
   const bounds = range.getBoundingClientRect();
@@ -284,15 +353,65 @@ function readSnapshot(ignore: DomElement): Snapshot | null {
   const last = rects.length > 0 ? rects[rects.length - 1]! : bounds;
   if (first.width === 0 && first.height === 0) return null;
 
-  return {
-    source: readSource(selection, range, start),
-    preview,
-    first,
-    last,
-    anchor: start,
-    composer: usableComposer(nearestUnique(transcript, COMPOSER) as DomTextArea | null),
-    agentId: agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB)),
-  };
+  // 1. Chat transcript
+  const transcript = start.closest(CHAT_SCROLL);
+  if (transcript && end.closest(CHAT_SCROLL) === transcript) {
+    const sourceAgentId = agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB));
+    return {
+      kind: "chat",
+      source: readSource(selection, range, start, null),
+      preview,
+      first,
+      last,
+      anchor: start,
+      composer: usableComposer(nearestUnique(transcript, COMPOSER) as DomTextArea | null),
+      sourceAgentId,
+      filePath: null,
+    };
+  }
+
+  // 2. Markdown preview inside a file pane (or standalone markdown preview frame)
+  const mdPreview = start.closest(MARKDOWN_PREVIEW);
+  if (mdPreview && end.closest(MARKDOWN_PREVIEW) === mdPreview) {
+    const filePane = mdPreview.closest(FILE_PANE) ?? mdPreview;
+    const filePath = extractFileNameFromPane(filePane);
+    return {
+      kind: "markdown",
+      source: readSource(selection, range, start, filePath),
+      preview,
+      first,
+      last,
+      anchor: start,
+      composer: null,
+      sourceAgentId: null,
+      filePath,
+    };
+  }
+
+  // 3. Markdown source editor inside a file pane
+  const sourceEditor = start.closest(FILE_SOURCE_EDITOR);
+  if (sourceEditor && end.closest(FILE_SOURCE_EDITOR) === sourceEditor) {
+    const filePane = sourceEditor.closest(FILE_PANE);
+    if (filePane) {
+      const hasPreview = Boolean(filePane.querySelector(MARKDOWN_PREVIEW));
+      const filePath = extractFileNameFromPane(filePane);
+      if (hasPreview || isMarkdownFileName(filePath)) {
+        return {
+          kind: "markdown",
+          source: { text: selection.toString(), code: null, filePath },
+          preview,
+          first,
+          last,
+          anchor: start,
+          composer: null,
+          sourceAgentId: null,
+          filePath,
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -306,6 +425,28 @@ function nearestUnique(from: DomElement, selector: string): DomElement | null {
     if (visible.length === 1) return visible[0]!;
     if (visible.length > 1 || node.matches(PANE)) return null;
   }
+  return null;
+}
+
+function visibleActiveAgentIds(): string[] {
+  const tabs = Array.from(document.querySelectorAll(ACTIVE_AGENT_TAB)).filter(isVisible);
+  const ids: string[] = [];
+  for (const tab of tabs) {
+    const id = agentIdOf(tab);
+    if (id && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function agentIdFromEventTarget(target: DomNode | null): string | null {
+  const el = elementOf(target);
+  if (!el) return null;
+  const tab = el.closest('[data-testid^="workspace-tab-agent_"]');
+  if (tab) return agentIdOf(tab);
+  const transcript = el.closest(CHAT_SCROLL);
+  if (transcript) return agentIdOf(nearestUnique(transcript, ACTIVE_AGENT_TAB));
+  const composer = el.closest(COMPOSER);
+  if (composer) return agentIdOf(nearestUnique(composer, ACTIVE_AGENT_TAB));
   return null;
 }
 
@@ -340,18 +481,23 @@ function sameRange(a: Bounds, b: DomRange | undefined): boolean {
   );
 }
 
-function readSource(selection: DomSelection, range: DomRange, start: DomElement): QuoteSource {
+function readSource(
+  selection: DomSelection,
+  range: DomRange,
+  start: DomElement,
+  filePath: string | null,
+): QuoteSource {
   const common = elementOf(range.commonAncestorContainer);
   const block = common?.closest(CODE_BLOCK) ?? null;
   const inCode = Boolean(block || common?.closest(CODE_SPAN) || common?.closest(CODE_SURFACE));
   const code = inCode ? { language: block?.getAttribute(CODE_LANGUAGE_ATTRIBUTE) ?? null } : null;
-  return { text: hostMarkdown(start) ?? selection.toString(), code };
+  return { text: hostMarkdown(start) ?? selection.toString(), code, filePath };
 }
 
 /**
  * The selection as Markdown, from the host's own copy handler.
  *
- * Assistant messages carry a copy handler that turns the selection back into
+ * Rendered Markdown carries a copy handler that turns the selection back into
  * Markdown: lists, tables, emphasis, and fences survive. A synthetic copy event
  * with a private DataTransfer runs that handler without touching the system
  * clipboard. Selections the handler does not own come back null.
@@ -371,15 +517,11 @@ function hostMarkdown(target: DomElement): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Writing into the composer
+// Writing into a composer (DOM for the current visible pane, SDK for any chat)
 
 /**
- * Appends `snippet` as a new paragraph, leaves the caret after it, and reports
- * whether the composer took it.
- *
- * `insertText` goes through the browser's editing path, so the host's change
- * handler sees a real edit and the step is one undo. The native value setter
- * plus a bubbling `input` event is the fallback; a value check guards both.
+ * Appends `snippet` as a new paragraph in a visible DOM textarea, leaves the
+ * caret after it, and reports whether the composer took it.
  */
 function appendToComposer(input: DomTextArea, snippet: string): boolean {
   if (!input.isConnected) return false;
@@ -402,8 +544,22 @@ function appendToComposer(input: DomTextArea, snippet: string): boolean {
   return true;
 }
 
+/**
+ * Appends `snippet` to any chat's composer using Paseo's `client.composers` API
+ * (works whether or not that chat's tab is currently visible).
+ */
+function appendViaSdkComposer(owner: PluginClientContext, agentId: string, snippet: string): boolean {
+  if (typeof owner.composers !== "function") return false;
+  const [composer] = owner.composers({ agentId });
+  if (!composer) return false;
+  const before = composer.prompt ?? "";
+  const next = before + joinParagraph(before, snippet);
+  composer.setPrompt(next);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
-// Colors, read from the chat itself so the bar follows every theme
+// Colors, read from the page itself so the bar follows every theme
 
 type Rgba = [number, number, number, number];
 
@@ -460,27 +616,41 @@ function applyPalette(host: DomElement, anchor: DomElement): void {
   for (const [name, value] of tokens) host.style.setProperty(name, value);
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 // ---------------------------------------------------------------------------
-// The bar and the side chat card
+// The bar, target picker, and inline comment / side-chat card
 
 const ICON = {
   quote:
     '<path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/><path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z"/>',
+  comment:
+    '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   side: '<path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   ok: '<path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/>',
-  explain: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
+  explain:
+    '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
 } as const;
 
-function svg(paths: string): string {
-  return `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+function svg(paths: string, size = 14): string {
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 }
 
 const STYLE = `
 :host { all: initial; }
 * { box-sizing: border-box; }
 .panel {
+  position: relative;
   font-family: var(--pq-font);
   font-size: 13px;
   line-height: 18px;
@@ -492,18 +662,18 @@ const STYLE = `
   user-select: none;
   -webkit-user-select: none;
 }
-.bar { display: flex; align-items: center; gap: 2px; padding: 3px; }
-.card { display: none; flex-direction: column; gap: 8px; padding: 10px; width: min(440px, calc(100vw - 16px)); }
+.bar { display: flex; align-items: center; gap: 2px; padding: 3px; flex-wrap: nowrap; }
+.card { display: none; flex-direction: column; gap: 8px; padding: 10px; width: min(460px, calc(100vw - 16px)); }
 .panel[data-mode="card"] .bar { display: none; }
 .panel[data-mode="card"] .card { display: flex; }
 button {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: 0 0 auto;
   margin: 0;
-  padding: 5px 9px;
+  padding: 5px 8px;
   border: 0;
   border-radius: 7px;
   background: transparent;
@@ -518,6 +688,88 @@ button:disabled { opacity: 0.4; cursor: default; }
 button[hidden] { display: none; }
 .icon-only { padding: 5px 7px; }
 .divider { width: 1px; align-self: stretch; margin: 4px 2px; background: var(--pq-border); }
+.target-btn {
+  max-width: 170px;
+  color: var(--pq-muted);
+  font-size: 12px;
+  padding: 4px 7px;
+  border: 1px solid var(--pq-border);
+}
+.target-btn .target-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pq-muted);
+  white-space: nowrap;
+}
+.file-badge {
+  font-size: 11px;
+  color: var(--pq-muted);
+  background: var(--pq-hover);
+  padding: 2px 6px;
+  border-radius: 5px;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-badge:empty { display: none; }
+.menu {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+  margin-top: 4px;
+  border-top: 1px solid var(--pq-border);
+}
+.panel[data-menu="open"] .menu { display: flex; }
+.menu-item {
+  width: 100%;
+  justify-content: space-between;
+  text-align: left;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.menu-item[data-selected="true"] {
+  background: var(--pq-hover);
+  font-weight: 600;
+}
+.menu-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-item-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--pq-faint);
+}
+.menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--pq-border);
+}
+.menu-empty {
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--pq-faint);
+}
 .quote {
   max-height: 54px;
   overflow: hidden;
@@ -541,29 +793,41 @@ button[hidden] { display: none; }
 
 const MARKUP = `
 <style>${STYLE}</style>
-<div class="panel" data-mode="bar">
+<div class="panel" data-mode="bar" data-menu="closed">
   <div class="bar" role="toolbar" aria-label="Selection">
-    <button data-action="quote" title="Quote into the message box">${svg(ICON.quote)}Quote</button>
+    <button data-action="quote" title="Quote into the selected chat's message box">${svg(ICON.quote)}Quote</button>
+    <button data-action="comment" title="Write an inline comment and send it">${svg(ICON.comment)}Comment</button>
     <button data-action="ok" title="Send the quote with “ok”">${svg(ICON.ok)}ok</button>
     <button data-action="explain" title="Send the quote with “explain”">${svg(ICON.explain)}explain</button>
     <button data-action="side" title="Ask about this in a side chat">${svg(ICON.side)}Side chat</button>
     <span class="divider"></span>
+    <button data-action="toggle-target" class="target-btn" title="Choose target chat">
+      <span class="target-label">Chat</span>${svg(ICON.chevron, 12)}
+    </button>
     <button data-action="copy" class="icon-only" title="Copy as Markdown">${svg(ICON.copy)}</button>
   </div>
   <div class="card">
+    <div class="card-header">
+      <span class="card-title">Comment</span>
+      <span class="file-badge"></span>
+      <button data-action="toggle-target" class="target-btn" title="Choose target chat">
+        <span class="target-label">Chat</span>${svg(ICON.chevron, 12)}
+      </button>
+    </div>
     <div class="quote"></div>
     <slot name="input"></slot>
     <div class="footer">
       <span class="error" role="alert"></span>
       <span class="hint"></span>
       <button data-action="cancel">Cancel</button>
-      <button data-action="ask" class="primary">Ask</button>
+      <button data-action="submit" class="primary">Send</button>
     </div>
   </div>
+  <div class="menu" role="listbox" aria-label="Target chat"></div>
 </div>
 `;
 
-type Mode = "hidden" | "bar" | "side";
+type Mode = "hidden" | "bar" | "comment" | "side";
 
 /** One-click replies: each sends the quote followed by its own label. */
 const CANNED = ["ok", "explain"] as const;
@@ -613,10 +877,14 @@ function createSelectionBar(): () => void {
   shadow.innerHTML = MARKUP;
   const panel = shadow.querySelector(".panel")!;
   const quotePreview = shadow.querySelector(".quote")!;
+  const cardTitle = shadow.querySelector(".card-title")!;
+  const fileBadge = shadow.querySelector(".file-badge")!;
   const hint = shadow.querySelector(".hint")!;
   const error = shadow.querySelector(".error")!;
+  const menu = shadow.querySelector(".menu")!;
   const button = (action: string) =>
     shadow.querySelector(`[data-action="${action}"]`) as DomButton;
+  const targetLabels = () => Array.from(panel.querySelectorAll(".target-label"));
 
   const field = document.createElement("textarea");
   field.setAttribute("slot", "input");
@@ -652,6 +920,11 @@ function createSelectionBar(): () => void {
 
   let mode: Mode = "hidden";
   let snapshot: Snapshot | null = null;
+  let targetAgentId: string | null = null;
+  let availableChats: TargetChat[] = [];
+  let chatsLoading = false;
+  let chatsRequestId = 0;
+  let menuOpen = false;
   let busy = false;
   let pending = 0;
   let flashTimer = 0;
@@ -663,10 +936,125 @@ function createSelectionBar(): () => void {
     error.textContent = message;
   };
 
+  const setMenuOpen = (open: boolean) => {
+    menuOpen = open;
+    panel.setAttribute("data-menu", open ? "open" : "closed");
+    if (open) renderMenu();
+    if (snapshot && mode !== "hidden") {
+      place(mode === "bar" ? snapshot.first : snapshot.last, mode === "bar" ? "above" : "below");
+    }
+  };
+
+  const chatTitleFor = (agentId: string | null): string => {
+    if (!agentId) return chatsLoading ? "Loading…" : "Select chat";
+    const found = availableChats.find((chat) => chat.agentId === agentId);
+    if (found) return found.title;
+    return agentId.slice(0, 12);
+  };
+
+  const updateTargetUi = () => {
+    const label =
+      mode === "side"
+        ? targetAgentId
+          ? `Fork: ${chatTitleFor(targetAgentId)}`
+          : "Pick parent chat"
+        : chatTitleFor(targetAgentId);
+    for (const el of targetLabels()) {
+      el.textContent = label;
+    }
+    const hasTarget = Boolean(targetAgentId);
+    const canQuote = Boolean(
+      (snapshot?.composer && targetAgentId === snapshot.sourceAgentId) || hasTarget,
+    );
+    button("quote").disabled = !canQuote;
+    button("comment").disabled = !hasTarget;
+    for (const reply of CANNED) {
+      button(reply).disabled = !hasTarget;
+    }
+    button("side").disabled = !hasTarget;
+    if (menuOpen) renderMenu();
+  };
+
+  const renderMenu = () => {
+    if (chatsLoading && availableChats.length === 0) {
+      menu.innerHTML = `<div class="menu-empty">Loading chats…</div>`;
+      return;
+    }
+    const items: string[] = [];
+    const currentWorkspaceId =
+      availableChats.find((chat) => chat.agentId === targetAgentId)?.workspaceId ?? null;
+    const ordered = [...availableChats].sort((a, b) => {
+      // Pin current source chat, then same-workspace chats, then recency.
+      const aSource = a.agentId === snapshot?.sourceAgentId ? 1 : 0;
+      const bSource = b.agentId === snapshot?.sourceAgentId ? 1 : 0;
+      if (aSource !== bSource) return bSource - aSource;
+      const aWs = currentWorkspaceId && a.workspaceId === currentWorkspaceId ? 1 : 0;
+      const bWs = currentWorkspaceId && b.workspaceId === currentWorkspaceId ? 1 : 0;
+      if (aWs !== bWs) return bWs - aWs;
+      return b.updatedAt - a.updatedAt;
+    });
+
+    if (ordered.length === 0) {
+      items.push(`<div class="menu-empty">No active chats found</div>`);
+    } else {
+      for (const chat of ordered) {
+        const selected = chat.agentId === targetAgentId;
+        const meta =
+          chat.agentId === snapshot?.sourceAgentId
+            ? "current"
+            : chat.status === "running"
+              ? "running"
+              : "";
+        items.push(
+          `<button class="menu-item" role="option" data-select-chat="${escapeHtml(chat.agentId)}" data-selected="${selected ? "true" : "false"}" title="${escapeHtml(chat.title)}">` +
+            `<span class="menu-item-label">${escapeHtml(chat.title)}</span>` +
+            (meta ? `<span class="menu-item-meta">${escapeHtml(meta)}</span>` : "") +
+            `</button>`,
+        );
+      }
+    }
+
+    if (mode !== "side") {
+      items.push(`<div class="menu-sep"></div>`);
+      items.push(
+        `<button class="menu-item" role="option" data-action="new-side-from-menu" ${!targetAgentId ? "disabled" : ""}>` +
+          `<span class="menu-item-label">${svg(ICON.plus, 12)} New side chat${targetAgentId ? ` (from ${escapeHtml(chatTitleFor(targetAgentId))})` : ""}</span>` +
+          `</button>`,
+      );
+    }
+
+    menu.innerHTML = items.join("");
+  };
+
+  const loadChats = (preferredId: string | null) => {
+    const reqId = ++chatsRequestId;
+    chatsLoading = true;
+    updateTargetUi();
+    void listTargetChats(registry().clients).then((chats) => {
+      if (reqId !== chatsRequestId || mode === "hidden") return;
+      chatsLoading = false;
+      availableChats = chats;
+      // Validate or fill targetAgentId: keep preferred if active, else pick visible or most recent.
+      if (preferredId && chats.some((chat) => chat.agentId === preferredId)) {
+        targetAgentId = preferredId;
+      } else if (!targetAgentId || !chats.some((chat) => chat.agentId === targetAgentId)) {
+        const visible = visibleActiveAgentIds().find((id) =>
+          chats.some((chat) => chat.agentId === id),
+        );
+        targetAgentId = visible ?? chats[0]?.agentId ?? preferredId;
+      }
+      updateTargetUi();
+    });
+  };
+
   const place = (anchor: DomRect, prefer: "above" | "below") => {
     const width = panel.offsetWidth;
     const height = panel.offsetHeight;
-    const left = clamp(anchor.left + anchor.width / 2 - width / 2, GAP, window.innerWidth - width - GAP);
+    const left = clamp(
+      anchor.left + anchor.width / 2 - width / 2,
+      GAP,
+      window.innerWidth - width - GAP,
+    );
     const above = anchor.top - height - GAP;
     const below = anchor.bottom + GAP;
     const fitsAbove = above >= GAP;
@@ -690,7 +1078,7 @@ function createSelectionBar(): () => void {
   const setBusy = (value: boolean) => {
     busy = value;
     field.readOnly = value;
-    for (const action of ["ask", "cancel"]) {
+    for (const action of ["submit", "cancel"]) {
       button(action).disabled = value;
     }
   };
@@ -699,6 +1087,7 @@ function createSelectionBar(): () => void {
     window.clearTimeout(flashTimer);
     mode = "hidden";
     snapshot = null;
+    setMenuOpen(false);
     setBusy(false);
     field.value = "";
     setError("");
@@ -706,45 +1095,119 @@ function createSelectionBar(): () => void {
     host.style.setProperty("display", "none", "important");
   };
 
+  const resolveInitialTarget = (next: Snapshot): string | null => {
+    if (next.sourceAgentId) {
+      saveLastAgentId(next.sourceAgentId);
+      return next.sourceAgentId;
+    }
+    const state = registry();
+    if (state.lastAgentId) return state.lastAgentId;
+    return visibleActiveAgentIds()[0] ?? null;
+  };
+
   const showBar = (next: Snapshot) => {
     snapshot = next;
     mode = "bar";
+    setMenuOpen(false);
     panel.setAttribute("data-mode", "bar");
-    button("quote").disabled = !next.composer;
+    button("quote").innerHTML = `${svg(ICON.quote)}Quote`;
+    button("comment").innerHTML = `${svg(ICON.comment)}Comment`;
     for (const reply of CANNED) {
-      button(reply).disabled = !next.agentId;
       button(reply).innerHTML = `${svg(ICON[reply])}${reply}`;
     }
-    button("side").disabled = !next.agentId;
+    button("side").innerHTML = `${svg(ICON.side)}Side chat`;
     button("copy").innerHTML = svg(ICON.copy);
+
+    targetAgentId = resolveInitialTarget(next);
+    updateTargetUi();
     applyPalette(host, next.anchor);
     host.style.setProperty("display", "block", "important");
     place(next.first, "above");
+    loadChats(targetAgentId);
   };
 
-  const openSideChat = () => {
+  const openCard = (nextMode: "comment" | "side") => {
     if (!snapshot) return;
-    mode = "side";
+    mode = nextMode;
+    setMenuOpen(false);
     panel.setAttribute("data-mode", "card");
     quotePreview.textContent = snapshot.preview;
+    fileBadge.textContent = snapshot.filePath ?? "";
     setError("");
     field.value = "";
-    field.placeholder = "Ask about this in a side chat…";
-    hint.textContent = "Enter — ask · Shift+Enter — new line";
+    if (nextMode === "comment") {
+      cardTitle.textContent = "Comment";
+      field.placeholder = "Write a comment…";
+      hint.textContent = "Enter — send · Shift+Enter — new line";
+      button("submit").textContent = "Send";
+    } else {
+      cardTitle.textContent = "Side chat";
+      field.placeholder = "Ask about this in a side chat…";
+      hint.textContent = "Enter — ask · Shift+Enter — new line";
+      button("submit").textContent = "Ask";
+    }
+    updateTargetUi();
     place(snapshot.last, "below");
     field.focus({ preventScroll: true });
   };
 
-  const quote = () => {
-    if (!snapshot?.composer) return;
-    if (appendToComposer(snapshot.composer, `${formatQuote(snapshot.source)}\n\n`)) hide();
+  const resolveOwner = async (agentId: string): Promise<PluginClientContext> => {
+    const cached = availableChats.find((chat) => chat.agentId === agentId);
+    if (cached) return cached.client;
+    return findOwner(agentId);
   };
 
-  /** Sends the quote with a canned reply to the agent; its button reports the outcome. */
+  const quote = () => {
+    const current = snapshot;
+    const agentId = targetAgentId;
+    if (!current || !agentId || busy) return;
+    saveLastAgentId(agentId);
+    const snippet = `${formatQuote(current.source)}\n\n`;
+
+    // Fast path: pasting into the currently visible chat we selected from.
+    if (current.composer && agentId === current.sourceAgentId) {
+      if (appendToComposer(current.composer, snippet)) {
+        hide();
+        return;
+      }
+    }
+
+    const targetBtn = button("quote");
+    busy = true;
+    targetBtn.disabled = true;
+    void (async () => {
+      try {
+        const owner = await resolveOwner(agentId);
+        if (appendViaSdkComposer(owner, agentId, snippet)) {
+          targetBtn.textContent = "Pasted";
+          window.clearTimeout(flashTimer);
+          flashTimer = window.setTimeout(hide, 900);
+          return;
+        }
+        if (current.composer && appendToComposer(current.composer, snippet)) {
+          hide();
+          return;
+        }
+        targetBtn.textContent = "No composer";
+        window.clearTimeout(flashTimer);
+        flashTimer = window.setTimeout(hide, 1400);
+      } catch (cause) {
+        console.error("[quote] Could not paste quote", cause);
+        targetBtn.textContent = "Failed";
+        window.clearTimeout(flashTimer);
+        flashTimer = window.setTimeout(hide, 1400);
+      } finally {
+        busy = false;
+      }
+    })();
+  };
+
+  /** Sends the quote with a canned reply to the target chat; its button reports the outcome. */
   const sendCanned = (reply: CannedReply) => {
     const current = snapshot;
-    if (!current?.agentId || busy) return;
-    const agentId = current.agentId;
+    const agentId = targetAgentId;
+    if (!current || !agentId || busy) return;
+    saveLastAgentId(agentId);
     const text = formatReply(current.source, reply);
     const target = button(reply);
     const flash = (label: string, ms: number) => {
@@ -756,15 +1219,18 @@ function createSelectionBar(): () => void {
     target.disabled = true;
     void (async () => {
       try {
-        const owner = await findOwner(agentId);
+        const owner = await resolveOwner(agentId);
         const outcome = await sendReply(owner.paseo, agentId, text, readSendBehavior());
         if (outcome === "queued") flash("Queued", 1400);
         else hide();
       } catch (cause) {
         console.error(`[quote] ${reply} was not sent`, cause);
-        // Nothing is lost: the reply lands in the message box instead.
-        if (current.composer && appendToComposer(current.composer, text)) hide();
-        else flash("Not sent", 2000);
+        // Nothing is lost: fall back to pasting into the composer.
+        if (current.composer && agentId === current.sourceAgentId && appendToComposer(current.composer, text)) {
+          hide();
+        } else {
+          flash("Not sent", 2000);
+        }
       }
     })();
   };
@@ -800,34 +1266,52 @@ function createSelectionBar(): () => void {
     }
   };
 
-  const askSide = () => {
+  const submitCard = () => {
     const current = snapshot;
-    if (!current?.agentId || !field.value.trim()) return;
-    const agentId = current.agentId;
-    const question = field.value;
-    void run(async () => {
-      const owner = await findOwner(agentId);
-      const side = await startSideChat(owner.paseo, {
-        agentId,
-        quote: formatQuote(current.source),
-        question,
+    const agentId = targetAgentId;
+    if (!current || !agentId || !field.value.trim()) return;
+    saveLastAgentId(agentId);
+
+    if (mode === "comment") {
+      const text = formatReply(current.source, field.value);
+      void run(async () => {
+        const owner = await resolveOwner(agentId);
+        const outcome = await sendReply(owner.paseo, agentId, text, readSendBehavior());
+        if (outcome === "queued") return "Queued behind the current turn.";
       });
-      owner.openPanel("side-chat", {
-        workspaceId: side.workspaceId,
-        agentId: side.agentId,
-        location: "explorer",
+      return;
+    }
+
+    if (mode === "side") {
+      const question = field.value;
+      void run(async () => {
+        const owner = await resolveOwner(agentId);
+        const side = await startSideChat(owner.paseo, {
+          agentId,
+          quote: formatQuote(current.source),
+          question,
+          filePath: current.filePath,
+        });
+        owner.openPanel("side-chat", {
+          workspaceId: side.workspaceId,
+          agentId: side.agentId,
+          location: "explorer",
+        });
       });
-    });
+    }
   };
 
   const actions: Record<string, () => void> = {
     quote,
+    comment: () => openCard("comment"),
     ok: () => sendCanned("ok"),
     explain: () => sendCanned("explain"),
-    side: openSideChat,
+    side: () => openCard("side"),
+    "toggle-target": () => setMenuOpen(!menuOpen),
+    "new-side-from-menu": () => openCard("side"),
     copy,
     cancel: hide,
-    ask: askSide,
+    submit: submitCard,
   };
 
   // A press inside the panel must not move the caret, or the page selection is
@@ -836,7 +1320,19 @@ function createSelectionBar(): () => void {
     if (event.target !== field) event.preventDefault();
   };
   const onPanelClick: DomListener = (event) => {
-    const target = elementOf(event.target)?.closest("button[data-action]") as DomButton | null;
+    const el = elementOf(event.target);
+    const selectChatBtn = el?.closest("button[data-select-chat]") as DomButton | null;
+    if (selectChatBtn) {
+      const chosen = selectChatBtn.getAttribute("data-select-chat");
+      if (chosen) {
+        targetAgentId = chosen;
+        saveLastAgentId(chosen);
+        setMenuOpen(false);
+        updateTargetUi();
+      }
+      return;
+    }
+    const target = el?.closest("button[data-action]") as DomButton | null;
     const action = target?.getAttribute("data-action");
     if (action && !target!.disabled) actions[action]?.();
   };
@@ -850,18 +1346,19 @@ function createSelectionBar(): () => void {
     if (event.isComposing) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      hide();
+      if (menuOpen) setMenuOpen(false);
+      else hide();
       return;
     }
     if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    askSide();
+    submitCard();
   };
   field.addEventListener("keydown", onFieldKeyDown);
 
   const sync = () => {
     pending = 0;
-    if (mode === "side") return;
+    if (mode === "comment" || mode === "side") return;
     const next = readSnapshot(host);
     if (next && dismissed && sameRange(dismissed, window.getSelection()?.getRangeAt(0))) return;
     dismissed = null;
@@ -875,9 +1372,17 @@ function createSelectionBar(): () => void {
   const inside = (event: DomEvent) => event.target !== null && host.contains(event.target);
 
   const onPointerDown: DomListener = (event) => {
+    // Remember which chat the user was interacting with so switching to a
+    // Markdown file preselects the chat they just came from.
+    const interactedAgentId = agentIdFromEventTarget(event.target);
+    if (interactedAgentId) saveLastAgentId(interactedAgentId);
+
     if (inside(event) || mode === "hidden") return;
-    // An unsent question survives a stray click; Escape or Cancel discards it.
-    if (mode === "side" && field.value.trim()) return;
+    // An unsent comment/question survives a stray click; Escape or Cancel discards it.
+    if ((mode === "comment" || mode === "side") && field.value.trim()) {
+      if (menuOpen) setMenuOpen(false);
+      return;
+    }
     const selection = window.getSelection();
     dismissed = selection && selection.rangeCount > 0 ? boundsOf(selection.getRangeAt(0)) : null;
     hide();

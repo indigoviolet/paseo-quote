@@ -1,5 +1,6 @@
 import { type PluginAgentPanelProps, useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
+import { AgentChat } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   Platform,
@@ -20,7 +21,7 @@ const MONO = Platform.select({
 
 type Block = { kind: "text" | "quote" | "code"; text: string };
 
-/** Enough Markdown structure to read a reply: fences, quotes, and paragraphs. */
+/** Enough Markdown structure to read a reply on older hosts without AgentChat. */
 function splitBlocks(text: string): Block[] {
   const blocks: Block[] = [];
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -58,21 +59,34 @@ function message(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+const HAS_NATIVE_AGENT_CHAT = typeof AgentChat === "function";
+
 export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgentPanelProps) {
   const paseo = usePaseo();
   const agent = useAgent(agentId, (snapshot) => ({
     status: snapshot.status,
     title: snapshot.title,
+    metadata: snapshot.metadata,
   }));
+
+  const parentAgentId =
+    typeof agent?.metadata?.["quote.parentAgentId"] === "string"
+      ? agent.metadata["quote.parentAgentId"]
+      : null;
+  const parentTitle =
+    typeof agent?.metadata?.["quote.parentTitle"] === "string"
+      ? agent.metadata["quote.parentTitle"]
+      : null;
+
   const [turns, setTurns] = useState<ChatTurn[] | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
 
-  // History, then a refetch at most every 250 ms while the side agent streams.
-  // The projected timeline arrives with streamed chunks already merged.
+  // Fallback timeline subscription only when native <AgentChat /> is unavailable.
   useEffect(() => {
+    if (HAS_NATIVE_AGENT_CHAT) return;
     const handle = paseo.agents.ref(agentId);
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -129,6 +143,8 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
 
   const styles = useMemo(() => {
     const pad = layout.compact ? 12 : 14;
+    const baseSize = theme.fontSize?.base ?? 14;
+    const smSize = theme.fontSize?.sm ?? 12;
     return {
       screen: { flex: 1, backgroundColor: theme.colors.surface0 },
       header: {
@@ -140,10 +156,16 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
       },
-      title: { flex: 1, color: theme.colors.foreground, fontSize: 13, fontWeight: "600" as const },
-      status: { color: theme.colors.foregroundMuted, fontSize: 12 },
+      title: {
+        flex: 1,
+        color: theme.colors.foreground,
+        fontSize: Math.max(13, baseSize - 1),
+        fontWeight: "600" as const,
+      },
+      status: { color: theme.colors.foregroundMuted, fontSize: smSize },
       link: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
-      linkText: { color: theme.colors.accent, fontSize: 12, fontWeight: "500" as const },
+      linkText: { color: theme.colors.accent, fontSize: smSize, fontWeight: "500" as const },
+      chatContainer: { flex: 1, minHeight: 0 },
       list: { flex: 1 },
       listContent: { padding: pad, gap: 14 },
       userTurn: {
@@ -173,8 +195,8 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
         borderRadius: 6,
         backgroundColor: theme.colors.surface1,
       },
-      muted: { color: theme.colors.foregroundMuted, fontSize: 12 },
-      error: { color: theme.colors.statusDanger, fontSize: 12, paddingHorizontal: pad },
+      muted: { color: theme.colors.foregroundMuted, fontSize: smSize },
+      error: { color: theme.colors.statusDanger, fontSize: smSize, paddingHorizontal: pad },
       composer: {
         flexDirection: "row" as const,
         alignItems: "flex-end" as const,
@@ -211,7 +233,9 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
       <Text
         key={index}
         selectable
-        style={block.kind === "code" ? styles.code : block.kind === "quote" ? styles.quote : styles.text}
+        style={
+          block.kind === "code" ? styles.code : block.kind === "quote" ? styles.quote : styles.text
+        }
       >
         {block.text}
       </Text>
@@ -226,7 +250,17 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
         <Text style={styles.title} numberOfLines={1}>
           {agent?.title ?? "Side chat"}
         </Text>
-        {running ? <Text style={styles.status}>Thinking…</Text> : null}
+        {!HAS_NATIVE_AGENT_CHAT && running ? <Text style={styles.status}>Thinking…</Text> : null}
+        {navigation && parentAgentId ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Open parent session ${parentTitle ?? parentAgentId}`}
+            onPress={() => navigation.openAgent({ agentId: parentAgentId })}
+            style={styles.link}
+          >
+            <Text style={styles.linkText}>Parent</Text>
+          </Pressable>
+        ) : null}
         {navigation ? (
           <Pressable
             accessibilityRole="button"
@@ -239,44 +273,55 @@ export function SideChatPanel({ theme, layout, agentId, navigation }: PluginAgen
         ) : null}
       </View>
 
-      <ScrollView
-        ref={scroll}
-        style={styles.list}
-        contentContainerStyle={styles.listContent}
-        onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}
-      >
-        {turns === null ? <Text style={styles.muted}>Loading…</Text> : null}
-        {turns?.map((turn, index) => (
-          <View key={index} style={turn.role === "user" ? styles.userTurn : styles.assistantTurn}>
-            {renderBlocks(turn.text)}
+      {HAS_NATIVE_AGENT_CHAT ? (
+        <View style={styles.chatContainer}>
+          <AgentChat agentId={agentId} composer={{ controls: "none" }} />
+        </View>
+      ) : (
+        <>
+          <ScrollView
+            ref={scroll}
+            style={styles.list}
+            contentContainerStyle={styles.listContent}
+            onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}
+          >
+            {turns === null ? <Text style={styles.muted}>Loading…</Text> : null}
+            {turns?.map((turn, index) => (
+              <View
+                key={index}
+                style={turn.role === "user" ? styles.userTurn : styles.assistantTurn}
+              >
+                {renderBlocks(turn.text)}
+              </View>
+            ))}
+          </ScrollView>
+
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+
+          <View style={styles.composer}>
+            <TextInput
+              value={draft}
+              onChangeText={setDraft}
+              onKeyPress={onKeyPress}
+              placeholder="Ask a follow-up…"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              multiline
+              editable={!sending}
+              style={styles.input}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Send to the side chat"
+              accessibilityState={{ disabled: !canSend }}
+              disabled={!canSend}
+              onPress={() => void send()}
+              style={[styles.send, !canSend && { opacity: 0.45 }]}
+            >
+              <Text style={styles.sendText}>Send</Text>
+            </Pressable>
           </View>
-        ))}
-      </ScrollView>
-
-      {error ? <Text style={styles.error}>{error}</Text> : null}
-
-      <View style={styles.composer}>
-        <TextInput
-          value={draft}
-          onChangeText={setDraft}
-          onKeyPress={onKeyPress}
-          placeholder="Ask a follow-up…"
-          placeholderTextColor={theme.colors.foregroundMuted}
-          multiline
-          editable={!sending}
-          style={styles.input}
-        />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Send to the side chat"
-          accessibilityState={{ disabled: !canSend }}
-          disabled={!canSend}
-          onPress={() => void send()}
-          style={[styles.send, !canSend && { opacity: 0.45 }]}
-        >
-          <Text style={styles.sendText}>Send</Text>
-        </Pressable>
-      </View>
+        </>
+      )}
     </View>
   );
 }

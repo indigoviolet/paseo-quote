@@ -8,10 +8,12 @@ export interface QuoteSource {
   text: string;
   /** Set when the whole selection sits inside one code block, code span, or tool output. */
   code: { language: string | null } | null;
+  /** Set when the selection came from a Markdown file rather than a chat transcript. */
+  filePath?: string | null;
 }
 
 /**
- * The snippet a quote becomes in the composer.
+ * The snippet a quote becomes in the composer or sent message.
  *
  * Multi-line code keeps a fence: `>` in front of every line makes code unreadable
  * to the next reader and to the model. A single line of code stays a quote.
@@ -20,18 +22,22 @@ export function formatQuote(source: QuoteSource): string {
   const code = source.code;
   // Code keeps its indentation; prose loses the stray spaces a drag picks up.
   const text = code ? normalize(source.text) : normalize(source.text).trim();
+  let formatted: string;
   if (code && text.includes("\n")) {
     const fence = text.includes("```") ? "````" : "```";
-    return `${fence}${code.language ?? ""}\n${text}\n${fence}`;
+    formatted = `${fence}${code.language ?? ""}\n${text}\n${fence}`;
+  } else {
+    const body = code ? "`" + text.replace(/`/g, "\\`") + "`" : text;
+    formatted = body
+      .split("\n")
+      .map((line) => (line.trim() ? `> ${line}` : ">"))
+      .join("\n");
   }
-  const body = code ? "`" + text.replace(/`/g, "\\`") + "`" : text;
-  return body
-    .split("\n")
-    .map((line) => (line.trim() ? `> ${line}` : ">"))
-    .join("\n");
+  const file = source.filePath?.trim();
+  return file ? `From \`${file}\`:\n${formatted}` : formatted;
 }
 
-/** Quote plus reply, as one paragraph group. */
+/** Quote plus reply/comment, as one paragraph group. */
 export function formatReply(source: QuoteSource, reply: string): string {
   const answer = reply.trim();
   const quote = formatQuote(source);
@@ -51,7 +57,7 @@ export function joinParagraph(existing: string, snippet: string): string {
 
 function normalize(text: string): string {
   return text
-    .replace(/ /g, " ")
+    .replace(/\u00a0/g, " ")
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+$/gm, "")
     .replace(/^\n+|\n+$/g, "");
@@ -62,61 +68,44 @@ export interface ChatTurn {
   text: string;
 }
 
-const CONTEXT_TURNS = 8;
-const TURN_LIMIT = 6_000;
-const CONTEXT_LIMIT = 30_000;
+export interface SideChatPromptContext {
+  parentAgentId: string;
+  parentTitle?: string | null;
+  workspaceId: string;
+  filePath?: string | null;
+}
 
 /**
- * Instructions for a side chat. The side agent is a fresh session: Paseo cannot
- * fork a conversation, so the recent main-chat turns travel here instead.
+ * Instructions for a lightweight side chat.
+ *
+ * Instead of preloading a large transcript (or paying to carry a full forked
+ * cache), this links the parent session and teaches the side agent how to read
+ * the last few messages and explore further on demand.
  */
-export function buildSideChatSystemPrompt(turns: readonly ChatTurn[], quote: string): string {
-  const source = findSourceTurn(turns, quote);
-  const recent = turns.slice(-CONTEXT_TURNS);
-  const picked = source !== null && !recent.includes(turns[source]!) ? [turns[source]!, ...recent] : recent;
-
-  let budget = CONTEXT_LIMIT;
-  const rendered: string[] = [];
-  for (const turn of [...picked].reverse()) {
-    const text = clip(turn.text, TURN_LIMIT);
-    if (text.length > budget) break;
-    budget -= text.length;
-    rendered.unshift(`<${turn.role}>\n${text}\n</${turn.role}>`);
-  }
+export function buildSideChatSystemPrompt(context: SideChatPromptContext): string {
+  const parentLabel = context.parentTitle?.trim()
+    ? `${context.parentTitle.trim()} (${context.parentAgentId})`
+    : context.parentAgentId;
+  const originLine = context.filePath?.trim()
+    ? `The user highlighted a passage from \`${context.filePath.trim()}\` while working alongside that session.`
+    : "The user highlighted a passage from that session and opened this side chat so the main thread stays focused.";
 
   return [
-    "You are a side chat branched off a main conversation in the same workspace.",
-    "The user highlighted a passage from that conversation and asks about it here, so the main thread stays focused.",
-    "Answer the question about the quoted passage. Keep it conversational and concise.",
-    "Do not modify files or run commands that change state unless the user explicitly asks in this side chat.",
+    "You are a lightweight side chat branched off a parent Paseo conversation in the same workspace.",
+    originLine,
     "",
-    "Recent turns of the main conversation, oldest first:",
-    "<main_conversation>",
-    rendered.join("\n\n"),
-    "</main_conversation>",
+    "<parent_session>",
+    `agent_id: ${context.parentAgentId}`,
+    `title: ${parentLabel}`,
+    `workspace_id: ${context.workspaceId}`,
+    ...(context.filePath?.trim() ? [`source_file: ${context.filePath.trim()}`] : []),
+    "</parent_session>",
+    "",
+    "The parent conversation's transcript is not preloaded, so your context starts lean.",
+    "When the question depends on prior context, inspect the last few messages of the parent session using your Paseo tools (`get_agent_activity` or `paseo logs`) and explore earlier history or workspace files as needed.",
+    "Keep your answer conversational and concise.",
+    "Do not modify files or run state-changing commands unless the user explicitly asks in this side chat.",
   ].join("\n");
-}
-
-/** Index of the turn the quote was taken from, matched on letters and digits only. */
-function findSourceTurn(turns: readonly ChatTurn[], quote: string): number | null {
-  const needle = squash(quote).slice(0, 80);
-  if (needle.length < 8) return null;
-  for (let index = turns.length - 1; index >= 0; index -= 1) {
-    if (squash(turns[index]!.text).includes(needle)) return index;
-  }
-  return null;
-}
-
-function squash(text: string): string {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-}
-
-function clip(text: string, limit: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= limit) return trimmed;
-  const head = Math.floor(limit * 0.6);
-  const tail = limit - head;
-  return `${trimmed.slice(0, head)}\n[…]\n${trimmed.slice(-tail)}`;
 }
 
 /** Short, single-line side chat title from the question. */
