@@ -1013,6 +1013,13 @@ function createSelectionBar(): () => void {
     const items: string[] = [];
 
     if (mode === "side") {
+      items.push(
+        `<button class="menu-item" role="option" data-select-side-target="new" data-selected="${sideTarget === "new" ? "true" : "false"}">` +
+          `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
+          `<span class="menu-item-meta">fresh</span>` +
+          `</button>`,
+      );
+      items.push(`<div class="menu-sep"></div>`);
       const openTabs = visibleOpenAgentTabs();
       if (openTabs.length === 0) {
         items.push(`<div class="menu-empty">No open chat tabs in this workspace</div>`);
@@ -1030,19 +1037,31 @@ function createSelectionBar(): () => void {
           );
         }
       }
-      items.push(`<div class="menu-sep"></div>`);
-      items.push(
-        `<button class="menu-item" role="option" data-select-side-target="new" data-selected="${sideTarget === "new" ? "true" : "false"}">` +
-          `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
-          `<span class="menu-item-meta">fresh</span>` +
-          `</button>`,
-      );
       menu.innerHTML = items.join("");
       return;
     }
 
+    const openTabs = visibleOpenAgentTabs();
+    const defaultForkTab =
+      openTabs.find((tab) => tab.agentId === targetAgentId) ?? openTabs[0] ?? null;
+    if (defaultForkTab) {
+      items.push(
+        `<button class="menu-item" role="option" data-action="new-side-from-menu">` +
+          `<span class="menu-item-label">${svg(ICON.plus, 12)} Side chat (fork ${escapeHtml(chatTitleFor(defaultForkTab.agentId, defaultForkTab.title))})</span>` +
+          `</button>`,
+      );
+    }
+    items.push(
+      `<button class="menu-item" role="option" data-action="new-fresh-from-menu">` +
+        `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
+        `<span class="menu-item-meta">fresh</span>` +
+        `</button>`,
+    );
+    items.push(`<div class="menu-sep"></div>`);
+
     if (chatsLoading && availableChats.length === 0) {
-      menu.innerHTML = `<div class="menu-empty">Loading chats…</div>`;
+      items.push(`<div class="menu-empty">Loading chats…</div>`);
+      menu.innerHTML = items.join("");
       return;
     }
     const currentWorkspaceId =
@@ -1077,24 +1096,6 @@ function createSelectionBar(): () => void {
         );
       }
     }
-
-    const openTabs = visibleOpenAgentTabs();
-    const defaultForkTab =
-      openTabs.find((tab) => tab.agentId === targetAgentId) ?? openTabs[0] ?? null;
-    items.push(`<div class="menu-sep"></div>`);
-    if (defaultForkTab) {
-      items.push(
-        `<button class="menu-item" role="option" data-action="new-side-from-menu">` +
-          `<span class="menu-item-label">${svg(ICON.plus, 12)} Side chat (fork ${escapeHtml(chatTitleFor(defaultForkTab.agentId, defaultForkTab.title))})</span>` +
-          `</button>`,
-      );
-    }
-    items.push(
-      `<button class="menu-item" role="option" data-action="new-fresh-from-menu">` +
-        `<span class="menu-item-label">${svg(ICON.plus, 12)} New chat</span>` +
-        `<span class="menu-item-meta">fresh</span>` +
-        `</button>`,
-    );
 
     menu.innerHTML = items.join("");
   };
